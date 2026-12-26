@@ -1,38 +1,89 @@
-from transformers import AutoProcessor, AutoModelForCTC, AutoModelForSeq2SeqLM
-from phonemizer.backend import EspeakBackend
-from phonemizer.separator import Separator
-import torch
+"""Convert English text or 16 kHz speech to the project's compact phone notation."""
+import os
+from pathlib import Path
+import shutil
+
+DEFAULT_AUDIO_MODEL = "facebook/wav2vec2-xlsr-53-espeak-cv-ft"
+
+
+def encode_phone(phone):
+    # Preserve the historical ordered replacements used by the published examples.
+    # Apply only to phone data, never to T5 sentinel strings.
+    for ipa, code in _phn2word_mapping_table.items():
+        phone = phone.replace(ipa, code)
+    return phone
+
+
+def _prepare_espeak():
+    try:
+        from phonemizer.backend import EspeakBackend
+        from phonemizer.backend.espeak.wrapper import EspeakWrapper
+    except ImportError as error:
+        raise RuntimeError("Install phonemizer to convert English text or audio.") from error
+    if not os.getenv("PHONEMIZER_ESPEAK_LIBRARY") and not EspeakBackend.is_available():
+        # macOS can find the Homebrew binary but miss its sibling shared library.
+        for name in ("espeak-ng", "espeak"):
+            program = shutil.which(name)
+            if program:
+                library = Path(program).resolve().parents[1] / "lib" / f"lib{name}.dylib"
+                if library.is_file():
+                    EspeakWrapper.set_library(str(library))
+                    break
+    if not EspeakBackend.is_available():
+        raise RuntimeError("Install eSpeak NG or set PHONEMIZER_ESPEAK_LIBRARY to its shared library.")
+    return EspeakBackend
 
 
 class Telephonemizer:
-    def __init__(self, load_audio_model=True):
+    def __init__(self, load_audio_model=True, *, audio_model=DEFAULT_AUDIO_MODEL, local_files_only=False):
         self.load_audio_model = load_audio_model
-        if load_audio_model:
-            self.model = AutoModelForCTC.from_pretrained("facebook/wav2vec2-xlsr-53-espeak-cv-ft")
-            self.processor = AutoProcessor.from_pretrained("facebook/wav2vec2-xlsr-53-espeak-cv-ft")
-        self.separator = Separator(phone="", word="", syllable="")
-        self.backend = EspeakBackend(language="en-us",
-                                     language_switch="remove-flags", )
+        self.audio_model = audio_model
+        self.local_files_only = local_files_only
+        self.backend = None
+        self.model = None
+        self.processor = None
 
-    def convert_voice(self, audio_array):
-        if not self.load_audio_model:
-            assert ("should set load_audio_model to True when init")
-        input_values = self.processor(audio_array, return_tensors="pt").input_values
-        with torch.no_grad():
-            logits = self.model(input_values).logits
-
-        predicted_ids = torch.argmax(logits, dim=-1)
-        phonemes = self.processor.batch_decode(predicted_ids)[0].replace(" ", "")
-        for p, w in _phn2word_mapping_table.items():
-            phonemes = phonemes.replace(p, w)
-        return phonemes
+    def text_phones(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Enter non-empty English text.")
+        if self.backend is None:
+            backend = _prepare_espeak()
+            from phonemizer.separator import Separator
+            self.separator = Separator(phone=" ", word="\t", syllable="")
+            self.backend = backend(language="en-us", language_switch="remove-flags")
+        result = self.backend.phonemize([text.strip()], separator=self.separator, strip=True)
+        phones = result[0].split() if result else []
+        if not phones:
+            raise ValueError("No phones found. Include speech sounds or words.")
+        return phones
 
     def convert_text(self, text):
-        phonemes = self.backend.phonemize([text], separator=self.separator)
-        phonemes = phonemes[0].strip()
-        for p, w in _phn2word_mapping_table.items():
-            phonemes = phonemes.replace(p, w)
-        return phonemes
+        return "".join(encode_phone(phone) for phone in self.text_phones(text))
+
+    def convert_voice(self, audio_array, sampling_rate=16000):
+        if not self.load_audio_model:
+            raise ValueError("Enable load_audio_model=True before calling convert_voice.")
+        if sampling_rate != 16000:
+            raise ValueError("Resample to 16000 Hz before calling convert_voice.")
+        import numpy as np
+        samples = np.asarray(audio_array, dtype=np.float32)
+        if samples.ndim != 1 or samples.size < 400 or not np.isfinite(samples).all():
+            raise ValueError("Provide at least 400 finite samples as a mono waveform.")
+        try:
+            import torch
+            from transformers import AutoModelForCTC, AutoProcessor
+        except ImportError as error:
+            raise RuntimeError("Install the speech extra with pip install '.[speech]'.") from error
+        if self.model is None:
+            _prepare_espeak()
+            options = {"local_files_only": self.local_files_only}
+            self.processor = AutoProcessor.from_pretrained(self.audio_model, **options)
+            self.model = AutoModelForCTC.from_pretrained(self.audio_model, **options).eval()
+        inputs = self.processor(samples, sampling_rate=sampling_rate, return_tensors="pt")
+        with torch.inference_mode():
+            logits = self.model(**inputs).logits
+        phones = self.processor.batch_decode(logits.argmax(dim=-1))[0].split()
+        return "".join(encode_phone(phone) for phone in phones)
 
 
 _phn2word_mapping_table = {'ð': 'T',

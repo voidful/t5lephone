@@ -1,2 +1,2 @@
-phonemizer
-transformers
+numpy>=1.23,<3
+phonemizer>=3.2,<4

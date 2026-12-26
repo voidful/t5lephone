@@ -1,124 +1,103 @@
-import os
+"""Check a T5lephone CSV or train a ByT5-tokenized sequence-to-sequence model."""
+import argparse
+import csv
+from pathlib import Path
+import re
 
-import nlp2
-import pandas as pd
-import torch
-import wandb
-from accelerate import Accelerator
-from torch.utils.data import Dataset, DataLoader
-from tqdm import tqdm
-from transformers import ByT5Tokenizer, AutoModelForSeq2SeqLM, T5ForConditionalGeneration, \
-    LongT5ForConditionalGeneration
-
-wandb.init(project="t5lephone")
-
-# ======================== Parameter ========================
-input_csv = "data/en.train_filtered1.csv"
-tokenizer_config = "google/byt5-base"
-model_config = "google/byt5-base"
-max_source_length = 1024
-max_target_length = 200
-lr = 3e-4
-batch = 2
-train_epoch = 20
-grad_accum = 64
-save_dir = "./byt5_base"
+from telephone.masking import read_pairs
+from telephone.training import PhonePairs, load_model
 
 
-# ======================== Parameter ========================
-
-# encode the inputs
-class TextDataset(Dataset):
-    def __init__(self):
-        df = pd.read_csv(input_csv, names=["inputs", "targets"])
-        self.df = df
-        self.df = self.df.dropna()
-        self.df = self.df.reset_index(drop=True)
-        self.max_source_length = max_source_length
-        self.max_target_length = max_target_length
-
-    def __len__(self):
-        return len(self.df)
-
-    def __getitem__(self, idx):
-        encoding = tokenizer(
-            self.df["inputs"][idx],
-            padding="max_length",
-            max_length=self.max_source_length,
-            truncation=True,
-            return_tensors="pt",
-        )
-        input_ids, attention_mask = encoding.input_ids, encoding.attention_mask
-        targets = tokenizer(
-            self.df["targets"][idx],
-            padding="max_length",
-            max_length=self.max_target_length,
-            truncation=True,
-            return_tensors="pt",
-        )
-        labels = targets.input_ids
-        labels[labels == tokenizer.pad_token_id] = -100
-        return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
-
-    def collate_fn(self, d):
-        batch = {}
-        batch["input_ids"] = torch.stack([e["input_ids"] for e in d], dim=1)
-        batch["attention_mask"] = torch.stack([e["attention_mask"] for e in d], dim=1)
-        batch["labels"] = torch.stack([e["labels"] for e in d], dim=1)
-        return batch
+def check_csv(path, source_limit, target_limit):
+    count = 0
+    maxima = [0, 0]
+    for count, pair in enumerate(read_pairs(path), 1):
+        for i, (text, limit) in enumerate(zip(pair, (source_limit, target_limit))):
+            # Each sentinel is one extra token, all other characters use UTF-8 bytes.
+            size = len(re.sub(r"<extra_id_\d+>", "#", text).encode("utf-8")) + 1  # EOS
+            if size > limit:
+                field = "source" if i == 0 else "target"
+                raise ValueError(f"Row {count}: {field} has {size} ByT5 tokens (limit {limit}).")
+            maxima[i] = max(maxima[i], size)
+    if not count:
+        raise ValueError("No training pairs found.")
+    print(f"Checked {count} pairs. Longest ByT5 source/target with EOS: {maxima[0]}/{maxima[1]}.")
+    return count
 
 
-steps = 0
-best_loss = 1000000
-avg_tail32_loss = 1000000
-save_steps = 100
-losses = []
+def train(args):
+    from transformers import ByT5Tokenizer, DataCollatorForSeq2Seq, Trainer, TrainingArguments
 
-data = TextDataset()
-loader = DataLoader(data, batch_size=batch)
-accelerator = Accelerator(log_with='wandb')
-tokenizer = ByT5Tokenizer.from_pretrained(tokenizer_config)
+    if args.save_dir.exists() and (not args.save_dir.is_dir() or any(args.save_dir.iterdir())):
+        raise ValueError("Choose an empty --save_dir.")
+    tokenizer = ByT5Tokenizer()
+    data = PhonePairs(args.input_csv, tokenizer, args.max_source_length, args.max_target_length)
+    model = load_model(args.model, local_files_only=args.local_files_only)
+    if model.get_input_embeddings().num_embeddings < len(tokenizer):
+        raise ValueError("Model vocabulary is too small for the ByT5 tokenizer.")
+    options = TrainingArguments(
+        output_dir=str(args.save_dir),
+        learning_rate=args.lr,
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=args.batch,
+        gradient_accumulation_steps=args.grad_accum,
+        max_steps=args.max_steps,
+        save_strategy="steps",
+        save_steps=args.save_steps,
+        report_to=args.report_to,
+        logging_steps=1,
+        seed=args.seed,
+        use_cpu=args.cpu,
+    )
+    trainer = Trainer(
+        model=model,
+        args=options,
+        train_dataset=data,
+        data_collator=DataCollatorForSeq2Seq(tokenizer, label_pad_token_id=-100),
+    )
+    trainer.train()
+    trainer.save_model()
+    if trainer.is_world_process_zero():
+        tokenizer.save_pretrained(args.save_dir)
+        print(f"Saved model and tokenizer to {args.save_dir}.")
 
-if 'byt5' in model_config:
-    model = T5ForConditionalGeneration.from_pretrained(model_config)
-elif 'longt5' in model_config:
-    model = LongT5ForConditionalGeneration.from_pretrained(model_config)
-else:
-    model = AutoModelForSeq2SeqLM.from_pretrained(model_config)
 
-optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
-model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
-for i in range(train_epoch):
-    for batch in tqdm(loader):
-        input_ids, attention_mask, labels = batch["input_ids"].squeeze(1), batch["attention_mask"].squeeze(1), batch[
-            "labels"].squeeze(1)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input_csv", type=Path, required=True, help="Headerless source,target CSV")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="Validate all rows offline without training")
+    mode.add_argument("--train", action="store_true", help="Load weights and train on the validated data")
+    parser.add_argument("--model", help="ByT5-compatible model ID or local directory")
+    parser.add_argument("--save_dir", type=Path)
+    parser.add_argument("--max_source_length", type=int, default=1024)
+    parser.add_argument("--max_target_length", type=int, default=200)
+    parser.add_argument("--batch", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--grad_accum", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--max_steps", type=int, default=-1, help="Positive update limit overrides epochs")
+    parser.add_argument("--save_steps", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument("--report_to", choices=("none", "wandb"), default="none")
+    args = parser.parse_args(argv)
+    if args.train and (not args.model or not args.save_dir):
+        parser.error("--train requires --model and --save_dir")
+    if min(args.batch, args.epochs, args.grad_accum, args.save_steps) < 1 or not 0 < args.lr < float("inf"):
+        parser.error("Batch size, epoch count, gradient accumulation, save steps and rate must be positive.")
+    if args.max_steps != -1 and args.max_steps <= 0:
+        parser.error("--max_steps must be positive or -1")
+    try:
+        check_csv(args.input_csv, args.max_source_length, args.max_target_length)
+        if args.train:
+            train(args)
+    except ImportError as error:
+        parser.error(f"{error}. Install training dependencies with pip install '.[train]'.")
+    except (OSError, ValueError, csv.Error) as error:
+        parser.error(str(error))
 
-        loss = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
-        if accelerator.is_main_process:
-            losses.append(loss.item())
-        accelerator.backward(loss)
 
-        # break
-        steps += 1
-        if steps % grad_accum == 0:
-            optimizer.step()
-            optimizer.zero_grad()
-        if steps % grad_accum == grad_accum - 1:
-            avg_tail32_loss = sum(losses[-32:]) / len(losses[-32:])
-            print("avg_tail32_loss:", avg_tail32_loss)
-            wandb.log({'avg_tail32_loss': avg_tail32_loss, 'step': steps})
-            if avg_tail32_loss < best_loss:
-                best_loss = avg_tail32_loss
-               
-            if (steps // grad_accum) % save_steps == 1: # set to 1 to check saving pipeline early
-                if not os.path.isdir(save_dir):
-                    os.makedirs(save_dir)
-                if accelerator.is_main_process:
-                    # accelerator.wait_for_everyone()
-                    unwrapped_model = accelerator.unwrap_model(model)
-                    unwrapped_model.save_pretrained(os.path.join(save_dir,str(steps // grad_accum)), save_config=True, save_function=accelerator.save,
-                                                    state_dict=accelerator.get_state_dict(model))
-                    nlp2.write_json({'avg_tail32_loss': avg_tail32_loss, 'step': steps, 'best_loss': best_loss, 'lr': lr},
-                                    os.path.join(save_dir,str(steps // grad_accum), "detail.json"))
-                    print("best, saving model")
-                losses = losses[-32:]
+if __name__ == "__main__":
+    main()
