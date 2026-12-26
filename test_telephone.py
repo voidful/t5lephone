@@ -29,6 +29,28 @@ class PhoneTests(unittest.TestCase):
             converter.convert_text(" ")
         self.assertIsNone(converter.model)
 
+    def test_non_latin_letters_never_reach_the_english_backend(self):
+        converter = Telephonemizer(False)
+        converter.backend = Mock()
+        for text in ("李老師，Hello！", "龘同學，Hello！", "hello 世界", "日本語", "Да"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "Latin.*U[+]"):
+                converter.convert_text(text)
+        converter.backend.phonemize.assert_not_called()
+        converter.separator = None
+        converter.backend.phonemize.return_value = ["h ə l oʊ"]
+        converter.convert_text("Café, hello! It’s 10:30.")
+        converter.backend.phonemize.assert_called_once()
+
+    def test_wiki_counts_skipped_sentences(self):
+        from data_processing.create_wiki_phoneme import convert_sentences
+        converter = Telephonemizer(False)
+        converter.backend = Mock()
+        converter.separator = None
+        converter.backend.phonemize.return_value = ["h ə l oʊ"]
+        good = "hello " * 20
+        rows, skipped = convert_sentences(good + "李" + chr(10) + good, str, converter)
+        self.assertEqual((rows, skipped), ([[good, "h@lO"]], 1))
+
     def test_convert_text_uses_complete_phones_and_preserves_repeats(self):
         converter = Telephonemizer()
         converter.backend = Mock()

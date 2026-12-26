@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import unicodedata
 
 DEFAULT_AUDIO_MODEL = "facebook/wav2vec2-xlsr-53-espeak-cv-ft"
 
@@ -34,6 +35,10 @@ def _prepare_espeak():
     return EspeakBackend
 
 
+class UnsupportedScriptError(ValueError):
+    """The English backend would read a character name instead of the word."""
+
+
 class Telephonemizer:
     def __init__(self, load_audio_model=True, *, audio_model=DEFAULT_AUDIO_MODEL, local_files_only=False):
         self.load_audio_model = load_audio_model
@@ -46,6 +51,12 @@ class Telephonemizer:
     def text_phones(self, text):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Enter non-empty English text.")
+        for position, char in enumerate(text, 1):
+            if char.isalpha() and "LATIN" not in unicodedata.name(char, ""):
+                raise UnsupportedScriptError(
+                    f"Expected English text with Latin letters. Found U+{ord(char):04X} "
+                    f"at character {position}. For other scripts, supply space-separated IPA instead."
+                )
         if self.backend is None:
             backend = _prepare_espeak()
             from phonemizer.separator import Separator

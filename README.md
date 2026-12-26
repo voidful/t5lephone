@@ -43,6 +43,17 @@ phones = Telephonemizer()
 print(phones.convert_text("hello"))  # h@lO on eSpeak 1.48
 ```
 
+The text backend uses US English. Non-Latin letters, including mixed input
+such as `Hello 世界`, raise `ValueError` before conversion. Otherwise eSpeak can
+produce the same letter names for different words. The error identifies the
+Unicode code point and its position. Accents, numbers and punctuation are
+allowed. This check cannot identify the language of Latin text.
+
+Use `--ipa` or the CSV converter's `--input-format ipa` for phonemes you have
+already verified. A mixed-script text batch stops at the affected line
+without publishing a partial file. The separate Wikipedia collection script
+skips such sentences and prints a count.
+
 Pronunciation can vary across speech engines. If phonemizer cannot locate
 eSpeak, set `PHONEMIZER_ESPEAK_LIBRARY` to the shared library file. The
 project retains its historical ordered IPA replacements within each phone.
