@@ -4,6 +4,8 @@ Convert English text or 16 kHz speech into compact phone codes. Turn those
 codes into masked inputs and targets for ByT5-style **pretraining**. These
 examples do not include downstream task labels for supervised fine-tuning.
 
+[Examples](example) · [Python package](pyproject.toml) · [Dependencies](requirements.txt)
+
 ## First example without a download
 
 From a checkout, Python 3.9+ alone can preview the IPA input and validate the
